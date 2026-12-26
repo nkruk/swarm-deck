@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod events;
 mod history;
+mod mailbox;
 mod mcp_server;
 mod secrets;
 mod tui;
