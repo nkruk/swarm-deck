@@ -337,6 +337,13 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect) {
             ),
         ),
         (
+            "/mail [send <a|all> <txt>|init]",
+            tr(
+                "buzón de agentes vía git (experimental, ~/.config/copilot-hive/mailbox.toml)",
+                "agent mailbox over git (experimental, ~/.config/copilot-hive/mailbox.toml)",
+            ),
+        ),
+        (
             "DB · lista",
             tr(
                 "Enter conectar/abrir · a añadir · d d borrar · x desconectar",

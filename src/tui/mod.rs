@@ -1729,6 +1729,16 @@ impl App {
                         t.typing = false;
                         self.open_db();
                     }
+                    q if q == "/mail" || q.starts_with("/mail ") => {
+                        let args = q[5..].to_string();
+                        t.editor.take();
+                        t.typing = false;
+                        // blocking git calls: fine for an experiment, move to a task before shipping
+                        match crate::mailbox::run_command(&args) {
+                            Ok(lines) => lines.into_iter().for_each(|l| t.push(Item::Note(l))),
+                            Err(e) => t.push(Item::Note(format!("/mail: {e:#}"))),
+                        }
+                    }
                     "/clear" | "/restart" => {
                         let fresh = t.editor.text.trim() == "/clear";
                         t.editor.take();

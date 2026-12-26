@@ -11,7 +11,7 @@
 //!
 //! Bodies are plaintext at rest. `Message.extra` keeps unknown fields (e.g. SecuredChat's
 //! `sig*` fields, or a future `enc` envelope) intact when messages are read and rewritten.
-#![allow(dead_code)] // not wired into the TUI yet
+
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -235,6 +235,71 @@ fn new_id(identity: &str) -> String {
     format!("{nanos:x}-{:x}-{}", std::process::id(), identity)
 }
 
+/// `~/.config/copilot-hive/mailbox.toml`:
+/// ```toml
+/// path = "/home/me/agent-bus"   # a dedicated git repo (clone of the shared bus)
+/// room = "hive"
+/// identity = "me-laptop"
+/// ```
+#[derive(Debug, Deserialize)]
+pub struct Config {
+    pub path: PathBuf,
+    #[serde(default = "default_room")]
+    pub room: String,
+    pub identity: String,
+}
+
+fn default_room() -> String {
+    "hive".into()
+}
+
+fn config_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".config/copilot-hive"))
+}
+
+impl Bus {
+    /// Opens the bus described by `mailbox.toml`.
+    pub fn from_config() -> Result<Self> {
+        let dir = config_dir()?;
+        let file = dir.join("mailbox.toml");
+        let text = fs::read_to_string(&file)
+            .with_context(|| format!("no {} (set path, room, identity)", file.display()))?;
+        let c: Config = toml::from_str(&text).with_context(|| format!("invalid {}", file.display()))?;
+        Self::new(c.path, &c.room, &c.identity, dir.join("mailbox-cursors"))
+    }
+}
+
+/// Runs one `/mail ...` command line and returns the lines to show in the transcript.
+pub fn run_command(args: &str) -> Result<Vec<String>> {
+    let args = args.trim();
+    let (cmd, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let rest = rest.trim();
+    match cmd {
+        "send" => {
+            let (to, body) = rest.split_once(char::is_whitespace).context("usage: /mail send <to|all> <text>")?;
+            let bus = Bus::from_config()?;
+            let to = (to != "all").then_some(to);
+            let out = bus.send(to, body.trim(), None)?;
+            let state = if out.published { "sent" } else { "saved locally, push failed (will retry on next sync)" };
+            Ok(vec![format!("📬 {state}: {}", out.id)])
+        }
+        "recv" | "" => {
+            let bus = Bus::from_config()?;
+            let msgs = bus.recv()?;
+            if msgs.is_empty() {
+                return Ok(vec!["📭 no new messages".into()]);
+            }
+            Ok(msgs.iter().map(|m| format!("📬 {} → {}: {}", m.from, m.to.as_deref().unwrap_or("all"), m.body)).collect())
+        }
+        "init" => {
+            Bus::from_config()?.init()?;
+            Ok(vec!["📬 bus initialised (commit created; push it once with git)".into()])
+        }
+        _ => bail!("usage: /mail [recv] | /mail send <to|all> <text> | /mail init  (config: ~/.config/copilot-hive/mailbox.toml)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +382,12 @@ mod tests {
         assert_eq!(m.extra.get("sig").and_then(Value::as_str), Some("abc"));
         assert!(serde_json::to_string(&m).unwrap().contains("\"sig_alg\":\"ssh\""));
         fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn config_parses_with_default_room() {
+        let c: Config = toml::from_str("path = \"/x\"\nidentity = \"me\"").unwrap();
+        assert_eq!(c.room, "hive");
     }
 
     #[test]
