@@ -6,7 +6,9 @@ description = "Multi-project TUI and agent dashboard for GitHub Copilot CLI"
 repository = "https://github.com/EstebanSalmeron/CopilotHive"
 
 [dependencies]
+age = { version = "0.13", features = ["ssh"] }
 anyhow = "1.0.105"
+base64 = "0.23.1"
 ratatui = "0.30.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
