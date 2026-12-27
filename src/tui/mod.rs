@@ -566,6 +566,7 @@ pub struct App {
     /// Newer release tag found at startup (`U` installs it).
     new_version: Option<String>,
     updating: bool,
+    mail: crate::mailbox::Hub,
     tabs: Vec<Tab>,
     next_id: usize,
     current: usize,
@@ -1729,6 +1730,13 @@ impl App {
                         t.typing = false;
                         self.open_db();
                     }
+                    q if q == "/mail" || q.starts_with("/mail ") => {
+                        let args = q[5..].to_string();
+                        t.editor.take();
+                        t.typing = false;
+                        // git and network run on a worker thread; results arrive via poll_mail
+                        self.mail.spawn_command(args);
+                    }
                     "/clear" | "/restart" => {
                         let fresh = t.editor.text.trim() == "/clear";
                         t.editor.take();
@@ -2101,6 +2109,15 @@ impl App {
         if let Err(e) = d.ask(spec.as_deref(), question) {
             t.push(Item::Note(format!("/db: {e}")));
         }
+    }
+
+    /// Shows messages found by the background mailbox poller in the current tab.
+    fn poll_mail(&mut self) -> bool {
+        let lines = self.mail.drain();
+        let t = &mut self.tabs[self.current];
+        let any = !lines.is_empty();
+        lines.into_iter().for_each(|l| t.push(Item::Note(l)));
+        any
     }
 
     /// Hands queued `/db` questions to the agent once their connection is ready.
@@ -2716,6 +2733,11 @@ pub async fn run(
         db_keys,
         new_version: None,
         updating: false,
+        mail: {
+            let hub = crate::mailbox::Hub::new();
+            hub.start_background();
+            hub
+        },
         saved_n: multi::load().len(),
         next_id: tabs.len(),
         recent: tabs.get(focus).map(|t| vec![t.id]).unwrap_or_default(),
@@ -2839,6 +2861,7 @@ async fn event_loop(
             last_tick = Instant::now();
             app.tick += 1;
             app.poll_db();
+            dirty |= app.poll_mail();
             app.poll_pr();
             dirty |= app.poll_k8s();
             if app.tick.is_multiple_of(10) {
@@ -2891,6 +2914,7 @@ mod tests {
             saved_n: 0,
             new_version: None,
             updating: false,
+            mail: crate::mailbox::Hub::new(),
             next_id: tabs.len(),
             recent: tabs.first().map(|t| vec![t.id]).unwrap_or_default(),
             tabs,
