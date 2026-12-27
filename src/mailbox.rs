@@ -23,11 +23,14 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::Mutex;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io::BufRead;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MARKER: &str = ".securedchat-bus";
@@ -36,6 +39,16 @@ static BUS_LOCK: Mutex<()> = Mutex::new(());
 const SIG_ALG: &str = "ed25519-raw";
 /// How many delivered message ids are remembered per room/identity (oldest forgotten first).
 const MAX_SEEN: usize = 5000;
+/// Every git call is killed after this long, so a dead network can't hold the bus lock forever.
+const GIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// After activity (a command, a received message) the poller checks this often...
+const ACTIVE_SECS: u64 = 3;
+/// ...for this long, then falls back to the configured idle interval.
+const ACTIVE_WINDOW_SECS: u64 = 120;
+/// Never check more often than this, whatever wakes the poller.
+const MIN_GAP: Duration = Duration::from_secs(2);
+const RING: &str = "hive-ping";
+static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 const START: &str = "@start";
 const PUSH_ATTEMPTS: u32 = 4;
 
@@ -231,9 +244,14 @@ pub struct Bus {
     cursor_dir: PathBuf,
     crypto: Crypto,
     signing: Signing,
+    doorbell: Option<Doorbell>,
 }
 
 impl Bus {
+    pub fn with_doorbell(mut self, d: Option<Doorbell>) -> Self {
+        self.doorbell = d;
+        self
+    }
     pub fn with_signing(mut self, signing: Signing) -> Self {
         self.signing = signing;
         self
@@ -249,7 +267,7 @@ impl Bus {
                 bail!("invalid {name} '{v}': use letters, digits, '-', '_' or '.'");
             }
         }
-        Ok(Self { root: root.into(), room: room.into(), identity: identity.into(), cursor_dir: cursor_dir.into(), crypto: Crypto::default(), signing: Signing::default() })
+        Ok(Self { root: root.into(), room: room.into(), identity: identity.into(), cursor_dir: cursor_dir.into(), crypto: Crypto::default(), signing: Signing::default(), doorbell: None })
     }
 
     fn chat_file(&self) -> PathBuf {
@@ -267,15 +285,14 @@ impl Bus {
     fn git(&self, args: &[&str]) -> Result<String> {
         let name = format!("user.name={}", self.identity);
         let email = format!("user.email={}@copilot-hive.local", self.identity);
-        let out = Command::new("git")
-            .arg("-C")
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
             .arg(&self.root)
             .args(["-c", &name, "-c", &email])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .output()
-            .context("failed to run git")?;
+            .stdin(Stdio::null());
+        let out = run_with_timeout(cmd, GIT_TIMEOUT).context("failed to run git")?;
         if !out.status.success() {
             bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -290,13 +307,38 @@ impl Bus {
         self.git(&["rev-parse", "--abbrev-ref", "HEAD"])
     }
 
-    /// Best-effort sync from the remote. Returns false when the bus is stale (pull failed).
+    /// True when the remote branch has commits we don't. One cheap `ls-remote` round trip, no
+    /// objects transferred; on any doubt (no tracking ref yet, command failed) answers true.
+    fn remote_changed(&self, branch: &str) -> bool {
+        let Ok(remote) = self.git(&["ls-remote", "origin", &format!("refs/heads/{branch}")]) else {
+            return true;
+        };
+        let Some(remote_sha) = remote.split_whitespace().next() else {
+            return false; // the remote has no such branch yet: nothing to fetch
+        };
+        let tracking = format!("refs/remotes/origin/{branch}");
+        let Ok(local_sha) = self.git(&["rev-parse", "-q", "--verify", &tracking]) else {
+            return true;
+        };
+        // also catches an earlier fetch whose rebase failed and left HEAD behind
+        remote_sha != local_sha || self.git(&["merge-base", "--is-ancestor", &tracking, "HEAD"]).is_err()
+    }
+
+    /// Best-effort sync from the remote, skipped when nothing changed upstream.
+    /// Returns false when the bus is stale (pull failed).
     pub fn pull(&self) -> bool {
         if !self.has_remote() {
             return true;
         }
         let Ok(branch) = self.branch() else { return false };
-        self.git(&["pull", "--rebase", "--autostash", "origin", &branch]).is_ok()
+        if !self.remote_changed(&branch) {
+            return true;
+        }
+        self.pull_force(&branch)
+    }
+
+    fn pull_force(&self, branch: &str) -> bool {
+        self.git(&["pull", "--rebase", "--autostash", "origin", branch]).is_ok()
     }
 
     fn push(&self) -> bool {
@@ -307,7 +349,9 @@ impl Bus {
             if self.git(&["push", "origin", "HEAD"]).is_ok() {
                 return true;
             }
-            self.pull();
+            if let Ok(branch) = self.branch() {
+                self.pull_force(&branch); // a rejected push means upstream moved: always fetch
+            }
             std::thread::sleep(Duration::from_millis(200 * u64::from(attempt + 1)));
         }
         false
@@ -380,6 +424,11 @@ impl Bus {
         let short: String = msg.id.chars().take(12).collect();
         self.git(&["commit", "-q", "-m", &format!("chat: {} {short}", self.room)])?;
         let published = self.push();
+        if published {
+            if let Some(d) = &self.doorbell {
+                d.ring();
+            }
+        }
         Ok(SendOutcome { id: msg.id, published })
     }
 
@@ -470,9 +519,17 @@ pub struct Config {
     pub trusted: BTreeMap<String, String>,
     #[serde(default)]
     pub verify: VerifyMode,
-    /// Check for new messages every N seconds while the TUI runs (0 = off).
+    /// Idle check interval in seconds while the TUI runs (minimum 5). After activity it checks
+    /// every few seconds for a couple of minutes. 0 = no background checks (unless a doorbell is set).
     #[serde(default)]
     pub poll_secs: u64,
+    /// Optional ntfy topic URL used as a "something new" doorbell, e.g. `https://ntfy.sh/hive-<random>`
+    /// or your own server. Off unless set.
+    #[serde(default)]
+    pub doorbell_url: Option<String>,
+    /// Access token for a protected ntfy server.
+    #[serde(default)]
+    pub doorbell_token: Option<String>,
 }
 
 fn default_room() -> String {
@@ -533,9 +590,11 @@ impl Bus {
             trusted.insert(name.clone(), parse_verifying_key(k).with_context(|| format!("trusted '{name}'"))?);
         }
         let signing = Signing { key, trusted, mode: c.verify };
+        let doorbell = Doorbell::from_config(&c)?;
         Ok(Self::new(c.path, &c.room, &c.identity, dir.join("mailbox-cursors"))?
             .with_crypto(crypto)
-            .with_signing(signing))
+            .with_signing(signing)
+            .with_doorbell(doorbell))
     }
 }
 
@@ -552,45 +611,215 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Background checker for the TUI: every `poll_secs` it runs `recv` and queues display lines.
-/// Returns `None` when mailbox.toml is absent or `poll_secs` is 0.
-pub struct Poller {
-    rx: std::sync::mpsc::Receiver<Vec<String>>,
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-impl Poller {
-    pub fn start() -> Option<Self> {
-        let text = fs::read_to_string(config_dir().ok()?.join("mailbox.toml")).ok()?;
-        let secs = toml::from_str::<Config>(&text).ok()?.poll_secs;
-        if secs == 0 {
-            return None;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
+fn mark_active() {
+    LAST_ACTIVITY.store(now_secs(), Ordering::Relaxed);
+}
+
+fn run_with_timeout(mut cmd: Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let drain = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
-            let mut last_err: Option<String> = None;
-            loop {
-                std::thread::sleep(Duration::from_secs(secs.max(5)));
-                // errors are reported once per change, not every cycle
-                let lines = match Bus::from_config().and_then(|b| b.recv()) {
-                    Ok(msgs) => {
-                        last_err = None;
-                        msgs.iter().map(display_line).collect()
-                    }
-                    Err(e) => {
-                        let text = format!("/mail poll: {e:#}");
-                        if last_err.as_deref() == Some(text.as_str()) { vec![] } else { last_err = Some(text.clone()); vec![text] }
-                    }
-                };
-                if !lines.is_empty() && tx.send(lines).is_err() {
-                    return; // UI is gone
-                }
+            let mut buf = vec![];
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|s| Box::new(s) as _));
+    let err = drain(child.stderr.take().map(|s| Box::new(s) as _));
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("timed out after {}s", limit.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
+/// Optional "doorbell": a tiny HTTP signal (ntfy-compatible) that says only "something new".
+/// It carries no content and no sender; receivers still fetch and verify everything from git, so
+/// a forged or missing ring costs at most one extra check or a slower one. Uses the system `curl`.
+#[derive(Clone)]
+pub struct Doorbell {
+    url: String,
+    token: Option<String>,
+}
+
+impl Doorbell {
+    fn from_config(c: &Config) -> Result<Option<Self>> {
+        let Some(url) = c.doorbell_url.clone().filter(|u| !u.trim().is_empty()) else { return Ok(None) };
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            bail!("doorbell_url must start with https:// (or http:// for a local test server)");
+        }
+        if let Some(t) = &c.doorbell_token {
+            if t.chars().any(|ch| ch == '"' || ch.is_control()) {
+                bail!("doorbell_token contains invalid characters");
+            }
+        }
+        Ok(Some(Self { url: url.trim_end_matches('/').to_string(), token: c.doorbell_token.clone() }))
+    }
+
+    /// Starts curl; the token goes through stdin (`-K -`) so it never shows up in `ps`.
+    fn spawn_curl(&self, args: &[&str], url: &str) -> std::io::Result<Child> {
+        let mut cmd = Command::new("curl");
+        cmd.args(["-sS", "-H", "Cache: no", "-H", "Firebase: no"]).args(args);
+        if self.token.is_some() {
+            cmd.args(["-K", "-"]);
+        }
+        cmd.arg(url).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Some(t) = &self.token {
+                let _ = writeln!(stdin, "header = \"Authorization: Bearer {t}\"");
+            }
+        }
+        Ok(child)
+    }
+
+    /// Fire and forget: tell the other agents "check the bus".
+    fn ring(&self) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Ok(mut c) = me.spawn_curl(&["-m", "10", "-d", RING], &me.url) {
+                let _ = c.wait();
             }
         });
-        Some(Self { rx })
+    }
+
+    /// Holds one stream open until it ends (or `max_secs`), sending `()` on every ring.
+    /// Returns how long the stream was up.
+    fn listen_once(&self, wake: &Sender<()>, max_secs: u64) -> Result<Duration> {
+        let started = std::time::Instant::now();
+        let secs = max_secs.to_string();
+        let mut child = self
+            .spawn_curl(&["-N", "--max-time", &secs], &format!("{}/raw", self.url))
+            .context("cannot run curl (needed for the doorbell)")?;
+        let out = child.stdout.take().context("no curl output")?;
+        for line in std::io::BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if line.trim() == RING && wake.send(()).is_err() {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(started.elapsed())
+    }
+}
+
+/// Everything the TUI needs: results of `/mail` commands and of background checks arrive on one
+/// channel, produced by worker threads so git and the network never block the UI.
+pub struct Hub {
+    tx: Sender<Vec<String>>,
+    rx: Receiver<Vec<String>>,
+}
+
+impl Hub {
+    pub fn new() -> Self {
+        let (tx, rx) = channel();
+        Self { tx, rx }
     }
 
     pub fn drain(&self) -> Vec<String> {
         self.rx.try_iter().flatten().collect()
+    }
+
+    /// Runs one `/mail ...` command on a worker thread.
+    pub fn spawn_command(&self, args: String) {
+        mark_active();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let lines = run_command(&args).unwrap_or_else(|e| vec![format!("/mail: {e:#}")]);
+            let _ = tx.send(lines);
+        });
+    }
+
+    /// Starts the checker (and the doorbell listener if configured). Does nothing when
+    /// mailbox.toml is missing, or when both `poll_secs` and the doorbell are off.
+    pub fn start_background(&self) {
+        let Some(text) = config_dir().ok().and_then(|d| fs::read_to_string(d.join("mailbox.toml")).ok()) else { return };
+        let Ok(cfg) = toml::from_str::<Config>(&text) else { return };
+        let doorbell = Doorbell::from_config(&cfg).ok().flatten();
+        if cfg.poll_secs == 0 && doorbell.is_none() {
+            return;
+        }
+        // with a doorbell the poll is only the safety net, so a slow default is enough
+        let idle = if cfg.poll_secs == 0 { 60 } else { cfg.poll_secs.max(5) };
+        let (wake_tx, wake_rx) = channel::<()>();
+        if let Some(d) = doorbell {
+            let (ui, wake) = (self.tx.clone(), wake_tx.clone());
+            std::thread::spawn(move || {
+                let mut backoff = 5u64;
+                let mut warned = false;
+                loop {
+                    match d.listen_once(&wake, 900) {
+                        Ok(up) => {
+                            warned = false;
+                            backoff = if up > Duration::from_secs(30) { 5 } else { (backoff * 2).min(60) };
+                        }
+                        Err(e) => {
+                            if !warned {
+                                warned = true;
+                                let _ = ui.send(vec![format!("/mail doorbell: {e:#} (falling back to polling)")]);
+                            }
+                            backoff = (backoff * 2).min(60);
+                        }
+                    }
+                    if wake.send(()).is_err() {
+                        return; // after any reconnect, check once in case a ring was missed
+                    }
+                    std::thread::sleep(Duration::from_secs(backoff));
+                }
+            });
+        }
+        let ui = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut last_err: Option<String> = None;
+            let mut last_check = std::time::Instant::now() - MIN_GAP;
+            loop {
+                let active = now_secs().saturating_sub(LAST_ACTIVITY.load(Ordering::Relaxed)) < ACTIVE_WINDOW_SECS;
+                let wait = Duration::from_secs(if active { ACTIVE_SECS } else { idle });
+                let _ = wake_rx.recv_timeout(wait);
+                while wake_rx.try_recv().is_ok() {} // coalesce a burst of rings
+                if let Some(rest) = MIN_GAP.checked_sub(last_check.elapsed()) {
+                    std::thread::sleep(rest);
+                }
+                last_check = std::time::Instant::now();
+                // errors are reported once per change, not every cycle
+                let lines: Vec<String> = match Bus::from_config().and_then(|b| b.recv()) {
+                    Ok(msgs) => {
+                        last_err = None;
+                        if !msgs.is_empty() {
+                            mark_active();
+                        }
+                        msgs.iter().map(display_line).collect()
+                    }
+                    Err(e) => {
+                        let text = format!("/mail poll: {e:#}");
+                        if last_err.as_deref() == Some(text.as_str()) {
+                            vec![]
+                        } else {
+                            last_err = Some(text.clone());
+                            vec![text]
+                        }
+                    }
+                };
+                if !lines.is_empty() && ui.send(lines).is_err() {
+                    return; // UI is gone
+                }
+            }
+        });
     }
 }
 
@@ -649,11 +878,18 @@ pub fn run_command(args: &str) -> Result<Vec<String>> {
             }
             Ok(out)
         }
+        "topic" => {
+            let hex: String = random_seed()?[..16].iter().map(|b| format!("{b:02x}")).collect();
+            Ok(vec![
+                format!("doorbell_url = \"https://ntfy.sh/hive-{hex}\""),
+                "(anyone who knows the topic name can ring or listen: keep it secret, or self-host ntfy)".into(),
+            ])
+        }
         "init" => {
             Bus::from_config()?.init()?;
             Ok(vec!["📬 bus initialised (commit created; push it once with git)".into()])
         }
-        _ => bail!("usage: /mail [recv] | /mail send <to|all> <text> | /mail init | /mail keygen  (config: ~/.config/copilot-hive/mailbox.toml)"),
+        _ => bail!("usage: /mail [recv] | /mail send <to|all> <text> | /mail init | /mail keygen | /mail topic  (config: ~/.config/copilot-hive/mailbox.toml)"),
     }
 }
 
@@ -839,6 +1075,87 @@ mod tests {
         assert_eq!(got.len(), 1, "replays must be dropped: {got:?}");
         assert_eq!(got[0].body, "later message");
         fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn remote_changed_detects_new_commits_without_fetching() {
+        let (base, a, b) = setup();
+        let branch = a.branch().unwrap();
+        assert!(!a.remote_changed(&branch), "nothing new right after setup");
+        b.send(None, "hello", None).unwrap();
+        assert!(a.remote_changed(&branch), "b pushed, a must see a change");
+        assert!(a.pull());
+        assert!(!a.remote_changed(&branch), "after pulling there is nothing new");
+        assert_eq!(a.read_all().unwrap().len(), 1);
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn git_style_commands_time_out() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null());
+        let t = std::time::Instant::now();
+        let err = run_with_timeout(cmd, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// One-shot HTTP server: remembers the request, answers with `reply` as the body.
+    fn fake_server(reply: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/topic", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut sock, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            write!(sock, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{reply}").unwrap();
+            req
+        });
+        (url, h)
+    }
+
+    fn have_curl() -> bool {
+        Command::new("curl").arg("--version").output().is_ok()
+    }
+
+    #[test]
+    fn doorbell_listener_wakes_only_on_a_ring() {
+        if !have_curl() {
+            return;
+        }
+        let (url, server) = fake_server("\nsomething else\nhive-ping\n\n");
+        let d = Doorbell { url, token: Some("tk_secret".into()) };
+        let (tx, rx) = channel();
+        d.listen_once(&tx, 10).unwrap();
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /topic/raw"), "{req}");
+        assert!(req.contains("Authorization: Bearer tk_secret"), "token sent via stdin config");
+        assert!(rx.try_recv().is_ok(), "ring wakes");
+        assert!(rx.try_recv().is_err(), "other lines and keepalives don't");
+    }
+
+    #[test]
+    fn ringing_posts_an_opaque_body_with_no_cache() {
+        if !have_curl() {
+            return;
+        }
+        let (url, server) = fake_server("ok");
+        Doorbell { url, token: None }.ring();
+        let req = server.join().unwrap();
+        assert!(req.starts_with("POST /topic"), "{req}");
+        assert!(req.contains("hive-ping") && req.contains("Cache: no"));
+        assert!(!req.to_lowercase().contains("agent-"), "no identities in the ring");
+    }
+
+    #[test]
+    fn doorbell_url_must_be_http() {
+        let mut c: Config = toml::from_str("path = \"/x\"\nidentity = \"me\"\ndoorbell_url = \"ftp://x\"").unwrap();
+        assert!(Doorbell::from_config(&c).is_err());
+        c.doorbell_url = Some("https://ntfy.example/abc/".into());
+        assert_eq!(Doorbell::from_config(&c).unwrap().unwrap().url, "https://ntfy.example/abc");
+        c.doorbell_url = None;
+        assert!(Doorbell::from_config(&c).unwrap().is_none());
     }
 
     #[test]

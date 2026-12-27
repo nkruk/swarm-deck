@@ -566,7 +566,7 @@ pub struct App {
     /// Newer release tag found at startup (`U` installs it).
     new_version: Option<String>,
     updating: bool,
-    mail_poller: Option<crate::mailbox::Poller>,
+    mail: crate::mailbox::Hub,
     tabs: Vec<Tab>,
     next_id: usize,
     current: usize,
@@ -1734,11 +1734,8 @@ impl App {
                         let args = q[5..].to_string();
                         t.editor.take();
                         t.typing = false;
-                        // blocking git calls: fine for an experiment, move to a task before shipping
-                        match crate::mailbox::run_command(&args) {
-                            Ok(lines) => lines.into_iter().for_each(|l| t.push(Item::Note(l))),
-                            Err(e) => t.push(Item::Note(format!("/mail: {e:#}"))),
-                        }
+                        // git and network run on a worker thread; results arrive via poll_mail
+                        self.mail.spawn_command(args);
                     }
                     "/clear" | "/restart" => {
                         let fresh = t.editor.text.trim() == "/clear";
@@ -2116,8 +2113,7 @@ impl App {
 
     /// Shows messages found by the background mailbox poller in the current tab.
     fn poll_mail(&mut self) -> bool {
-        let Some(p) = &self.mail_poller else { return false };
-        let lines = p.drain();
+        let lines = self.mail.drain();
         let t = &mut self.tabs[self.current];
         let any = !lines.is_empty();
         lines.into_iter().for_each(|l| t.push(Item::Note(l)));
@@ -2737,7 +2733,11 @@ pub async fn run(
         db_keys,
         new_version: None,
         updating: false,
-        mail_poller: crate::mailbox::Poller::start(),
+        mail: {
+            let hub = crate::mailbox::Hub::new();
+            hub.start_background();
+            hub
+        },
         saved_n: multi::load().len(),
         next_id: tabs.len(),
         recent: tabs.get(focus).map(|t| vec![t.id]).unwrap_or_default(),
@@ -2914,7 +2914,7 @@ mod tests {
             saved_n: 0,
             new_version: None,
             updating: false,
-            mail_poller: None,
+            mail: crate::mailbox::Hub::new(),
             next_id: tabs.len(),
             recent: tabs.first().map(|t| vec![t.id]).unwrap_or_default(),
             tabs,
