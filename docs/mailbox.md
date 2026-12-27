@@ -64,7 +64,8 @@ B does the same with `alice`'s keys.
 | Visible to anyone with repo access | sender, recipient, timestamp, message ids, reply links, message sizes |
 | Trust anchor | The keys you pinned by hand. A wrong key in `[recipients]` or `[trusted]` defeats everything. |
 | Endpoint | Whatever runs the app and holds the key file is trusted; it also sees plaintext. |
-| Not covered | Replay (a captured valid message re-appended to the log shows again), deleted or reordered history, a stolen key file. |
+| Replay | Each message id is delivered once per identity; a re-appended copy of an old message is ignored. The last 5000 ids are remembered, so a very old message can replay after that many newer ones. |
+| Not covered | Deleted or reordered history, a stolen key file, replay on a brand-new identity (it starts at the end of the log, so old messages are never shown). |
 
 ## Troubleshooting
 - `STALE`/push failures: the message is committed locally and goes out on the next successful send.

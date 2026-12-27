@@ -34,6 +34,8 @@ const MARKER: &str = ".securedchat-bus";
 /// Serialises bus operations inside this process (UI commands vs. the background poller).
 static BUS_LOCK: Mutex<()> = Mutex::new(());
 const SIG_ALG: &str = "ed25519-raw";
+/// How many delivered message ids are remembered per room/identity (oldest forgotten first).
+const MAX_SEEN: usize = 5000;
 const START: &str = "@start";
 const PUSH_ATTEMPTS: u32 = 4;
 
@@ -254,6 +256,10 @@ impl Bus {
         self.root.join(&self.room).join("chat.jsonl")
     }
 
+    fn seen_file(&self) -> PathBuf {
+        self.cursor_dir.join(format!("{}__{}.seen", self.room, self.identity))
+    }
+
     fn cursor_file(&self) -> PathBuf {
         self.cursor_dir.join(format!("{}__{}", self.room, self.identity))
     }
@@ -407,6 +413,19 @@ impl Bus {
         fs::create_dir_all(&self.cursor_dir)?;
         // an empty log anchors at START so the first message ever sent is still delivered
         fs::write(self.cursor_file(), all.last().map_or(START, |m| m.id.as_str()))?;
+        // replay protection: a message id is delivered once; re-appended copies are dropped
+        let mut seen: Vec<String> = fs::read_to_string(self.seen_file())
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        let known: std::collections::HashSet<String> = seen.iter().cloned().collect();
+        let mut batch = std::collections::HashSet::new();
+        let new: Vec<Message> =
+            new.into_iter().filter(|m| !known.contains(&m.id) && batch.insert(m.id.clone())).collect();
+        if !new.is_empty() {
+            seen.extend(new.iter().map(|m| m.id.clone()));
+            let keep = seen.len().saturating_sub(MAX_SEEN);
+            fs::write(self.seen_file(), seen[keep..].join("\n") + "\n")?;
+        }
         let mut out: Vec<Message> =
             new.into_iter().filter(|m| m.from != self.identity && m.addressed_to(&self.identity)).collect();
         for m in &mut out {
@@ -801,6 +820,24 @@ mod tests {
         let got = b.recv().unwrap();
         assert_eq!(got[0].extra["verified"], "unsigned");
         assert!(got[0].body.starts_with("[rejected"));
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn replayed_messages_are_delivered_only_once() {
+        let (base, a, b) = setup();
+        b.recv().unwrap();
+        a.send(Some("agent-b"), "pay invoice 42", None).unwrap();
+        assert_eq!(b.recv().unwrap().len(), 1);
+        // an attacker with repo access re-appends the exact same line (valid signature included)
+        let line = fs::read_to_string(a.chat_file()).unwrap().lines().last().unwrap().to_string();
+        let mut f = OpenOptions::new().append(true).open(b.chat_file()).unwrap();
+        writeln!(f, "{line}\n{line}").unwrap();
+        drop(f);
+        a.send(Some("agent-b"), "later message", None).unwrap();
+        let got = b.recv().unwrap();
+        assert_eq!(got.len(), 1, "replays must be dropped: {got:?}");
+        assert_eq!(got[0].body, "later message");
         fs::remove_dir_all(base).ok();
     }
 
