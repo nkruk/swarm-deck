@@ -23,12 +23,17 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::sync::Mutex;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MARKER: &str = ".securedchat-bus";
+/// Serialises bus operations inside this process (UI commands vs. the background poller).
+static BUS_LOCK: Mutex<()> = Mutex::new(());
+const SIG_ALG: &str = "ed25519-raw";
 const START: &str = "@start";
 const PUSH_ATTEMPTS: u32 = 4;
 
@@ -144,15 +149,93 @@ impl Crypto {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyMode {
+    /// Don't check signatures.
+    Off,
+    /// Check and label each message (default).
+    #[default]
+    Warn,
+    /// Replace messages without a valid signature from a trusted sender with a placeholder.
+    Strict,
+}
+
+/// ed25519 message signing: authenticates `from`, which is otherwise just a string anyone can type.
+/// Keys are pinned by hand (`[trusted]` in mailbox.toml); compare them outside the bus.
+/// Not wire-compatible with SecuredChat's ssh-keygen signatures (`sig_alg` differs on purpose).
+#[derive(Default)]
+pub struct Signing {
+    pub key: Option<SigningKey>,
+    /// sender name -> pinned public key
+    pub trusted: BTreeMap<String, VerifyingKey>,
+    pub mode: VerifyMode,
+}
+
+fn canonical(m: &Message) -> Vec<u8> {
+    let ts = serde_json::to_string(&m.ts).unwrap_or_default();
+    let enc = m.extra.get("enc").and_then(|e| e.get("ct")).and_then(Value::as_str).unwrap_or("");
+    format!(
+        "copilot-hive-mailbox-v1\nid:{}\nfrom:{}\nto:{}\nts:{ts}\nreply_to:{}\nbody:{}\nenc:{enc}",
+        m.id,
+        m.from,
+        m.to.as_deref().unwrap_or(""),
+        m.reply_to.as_deref().unwrap_or(""),
+        m.body
+    )
+    .into_bytes()
+}
+
+impl Signing {
+    fn sign(&self, m: &mut Message) {
+        let Some(k) = &self.key else { return };
+        let sig = k.sign(&canonical(m));
+        m.extra.insert("sig".into(), Value::String(B64.encode(sig.to_bytes())));
+        m.extra.insert("sig_alg".into(), Value::String(SIG_ALG.into()));
+        m.extra.insert("sig_v".into(), Value::from(1));
+    }
+
+    /// Labels `m` with `verified`: ok | unsigned | untrusted-sender | bad-signature.
+    /// Returns false when strict mode rejects it.
+    fn check(&self, m: &mut Message) -> bool {
+        if self.mode == VerifyMode::Off {
+            return true;
+        }
+        let sig = m.extra.get("sig").and_then(Value::as_str).and_then(|s| B64.decode(s).ok());
+        let label = match (m.extra.get("sig_alg").and_then(Value::as_str), sig) {
+            (Some(SIG_ALG), Some(raw)) => match (self.trusted.get(&m.from), Signature::from_slice(&raw)) {
+                (None, _) => "untrusted-sender",
+                (Some(_), Err(_)) => "bad-signature",
+                (Some(vk), Ok(sig)) => {
+                    if vk.verify(&canonical(m), &sig).is_ok() { "ok" } else { "bad-signature" }
+                }
+            },
+            _ => "unsigned",
+        };
+        m.extra.insert("verified".into(), Value::String(label.into()));
+        if self.mode == VerifyMode::Strict && label != "ok" {
+            m.body = format!("[rejected: {label}]");
+            m.extra.remove("enc"); // never decrypt what failed verification
+            return false;
+        }
+        true
+    }
+}
+
 pub struct Bus {
     root: PathBuf,
     room: String,
     identity: String,
     cursor_dir: PathBuf,
     crypto: Crypto,
+    signing: Signing,
 }
 
 impl Bus {
+    pub fn with_signing(mut self, signing: Signing) -> Self {
+        self.signing = signing;
+        self
+    }
     pub fn with_crypto(mut self, crypto: Crypto) -> Self {
         self.crypto = crypto;
         self
@@ -164,7 +247,7 @@ impl Bus {
                 bail!("invalid {name} '{v}': use letters, digits, '-', '_' or '.'");
             }
         }
-        Ok(Self { root: root.into(), room: room.into(), identity: identity.into(), cursor_dir: cursor_dir.into(), crypto: Crypto::default() })
+        Ok(Self { root: root.into(), room: room.into(), identity: identity.into(), cursor_dir: cursor_dir.into(), crypto: Crypto::default(), signing: Signing::default() })
     }
 
     fn chat_file(&self) -> PathBuf {
@@ -258,6 +341,7 @@ impl Bus {
     }
 
     pub fn send(&self, to: Option<&str>, body: &str, reply_to: Option<&str>) -> Result<SendOutcome> {
+        let _guard = BUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.check_bus()?;
         self.pull();
         let sealed = self.crypto.seal(to, body)?;
@@ -269,7 +353,7 @@ impl Bus {
             }
             None => body.to_string(),
         };
-        let msg = Message {
+        let mut msg = Message {
             ts: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64(),
             id: new_id(&self.identity),
             from: self.identity.clone(),
@@ -279,6 +363,7 @@ impl Bus {
             reply_to: reply_to.map(str::to_string),
             extra,
         };
+        self.signing.sign(&mut msg);
         fs::create_dir_all(self.root.join(&self.room))?;
         let mut f = OpenOptions::new().create(true).append(true).open(self.chat_file())?;
         // one write call per line so concurrent appends never interleave mid-line
@@ -306,6 +391,7 @@ impl Bus {
     /// A brand-new identity has no cursor: it anchors at the current end of the log and
     /// returns nothing, so it never replays old history.
     pub fn recv(&self) -> Result<Vec<Message>> {
+        let _guard = BUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.check_bus()?;
         self.pull();
         let all = self.read_all()?;
@@ -323,7 +409,11 @@ impl Bus {
         fs::write(self.cursor_file(), all.last().map_or(START, |m| m.id.as_str()))?;
         let mut out: Vec<Message> =
             new.into_iter().filter(|m| m.from != self.identity && m.addressed_to(&self.identity)).collect();
-        out.iter_mut().for_each(|m| self.crypto.open(m));
+        for m in &mut out {
+            if self.signing.check(m) {
+                self.crypto.open(m);
+            }
+        }
         Ok(out)
     }
 }
@@ -353,10 +443,41 @@ pub struct Config {
     pub recipients: BTreeMap<String, String>,
     #[serde(default)]
     pub require_encryption: bool,
+    /// ed25519 signing seed file; default `~/.config/copilot-hive/mailbox.sign-key`.
+    #[serde(default)]
+    pub sign_key_file: Option<PathBuf>,
+    /// `name = "<base64 ed25519 public key>"` pinned keys of the other agents.
+    #[serde(default)]
+    pub trusted: BTreeMap<String, String>,
+    #[serde(default)]
+    pub verify: VerifyMode,
+    /// Check for new messages every N seconds while the TUI runs (0 = off).
+    #[serde(default)]
+    pub poll_secs: u64,
 }
 
 fn default_room() -> String {
     "hive".into()
+}
+
+fn parse_signing_key(text: &str) -> Result<SigningKey> {
+    let raw = B64.decode(text.trim()).context("signing key is not base64")?;
+    let seed: [u8; 32] = raw.try_into().map_err(|_| anyhow::anyhow!("signing key must be 32 bytes"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn parse_verifying_key(text: &str) -> Result<VerifyingKey> {
+    let raw = B64.decode(text.trim()).context("public key is not base64")?;
+    let bytes: [u8; 32] = raw.try_into().map_err(|_| anyhow::anyhow!("public key must be 32 bytes"))?;
+    VerifyingKey::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("invalid public key: {e}"))
+}
+
+fn random_seed() -> Result<[u8; 32]> {
+    let mut seed = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .context("no /dev/urandom (key generation supports macOS and Linux)")?
+        .read_exact(&mut seed)?;
+    Ok(seed)
 }
 
 fn config_dir() -> Result<PathBuf> {
@@ -383,7 +504,19 @@ impl Bus {
             recipients.insert(name.clone(), r);
         }
         let crypto = Crypto { identity, recipients, require: c.require_encryption };
-        Ok(Self::new(c.path, &c.room, &c.identity, dir.join("mailbox-cursors"))?.with_crypto(crypto))
+        let sign_file = c.sign_key_file.clone().unwrap_or_else(|| dir.join("mailbox.sign-key"));
+        let key = match fs::read_to_string(&sign_file) {
+            Ok(t) => Some(parse_signing_key(&t).with_context(|| sign_file.display().to_string())?),
+            Err(_) => None,
+        };
+        let mut trusted = BTreeMap::new();
+        for (name, k) in &c.trusted {
+            trusted.insert(name.clone(), parse_verifying_key(k).with_context(|| format!("trusted '{name}'"))?);
+        }
+        let signing = Signing { key, trusted, mode: c.verify };
+        Ok(Self::new(c.path, &c.room, &c.identity, dir.join("mailbox-cursors"))?
+            .with_crypto(crypto)
+            .with_signing(signing))
     }
 }
 
@@ -398,6 +531,58 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     #[cfg(not(unix))]
     fs::write(path, format!("{text}\n"))?;
     Ok(())
+}
+
+/// Background checker for the TUI: every `poll_secs` it runs `recv` and queues display lines.
+/// Returns `None` when mailbox.toml is absent or `poll_secs` is 0.
+pub struct Poller {
+    rx: std::sync::mpsc::Receiver<Vec<String>>,
+}
+
+impl Poller {
+    pub fn start() -> Option<Self> {
+        let text = fs::read_to_string(config_dir().ok()?.join("mailbox.toml")).ok()?;
+        let secs = toml::from_str::<Config>(&text).ok()?.poll_secs;
+        if secs == 0 {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut last_err: Option<String> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(secs.max(5)));
+                // errors are reported once per change, not every cycle
+                let lines = match Bus::from_config().and_then(|b| b.recv()) {
+                    Ok(msgs) => {
+                        last_err = None;
+                        msgs.iter().map(display_line).collect()
+                    }
+                    Err(e) => {
+                        let text = format!("/mail poll: {e:#}");
+                        if last_err.as_deref() == Some(text.as_str()) { vec![] } else { last_err = Some(text.clone()); vec![text] }
+                    }
+                };
+                if !lines.is_empty() && tx.send(lines).is_err() {
+                    return; // UI is gone
+                }
+            }
+        });
+        Some(Self { rx })
+    }
+
+    pub fn drain(&self) -> Vec<String> {
+        self.rx.try_iter().flatten().collect()
+    }
+}
+
+fn display_line(m: &Message) -> String {
+    let lock = if m.extra.contains_key("decrypted") { "🔒" } else { "" };
+    let sig = match m.extra.get("verified").and_then(Value::as_str) {
+        Some("ok") => "✓".to_string(),
+        Some(other) => format!("⚠{other}"),
+        None => String::new(),
+    };
+    format!("📬 {lock}{sig} {} → {}: {}", m.from, m.to.as_deref().unwrap_or("all"), m.body)
 }
 
 /// Runs one `/mail ...` command line and returns the lines to show in the transcript.
@@ -420,23 +605,30 @@ pub fn run_command(args: &str) -> Result<Vec<String>> {
             if msgs.is_empty() {
                 return Ok(vec!["📭 no new messages".into()]);
             }
-            Ok(msgs
-                .iter()
-                .map(|m| {
-                    let lock = if m.extra.contains_key("decrypted") { "🔒 " } else { "" };
-                    format!("📬 {lock}{} → {}: {}", m.from, m.to.as_deref().unwrap_or("all"), m.body)
-                })
-                .collect())
+            Ok(msgs.iter().map(display_line).collect())
         }
         "keygen" => {
-            let file = config_dir()?.join("mailbox.age-key");
-            if file.exists() {
-                bail!("{} already exists; refusing to overwrite", file.display());
+            let dir = config_dir()?;
+            fs::create_dir_all(&dir)?;
+            let (age_file, sign_file) = (dir.join("mailbox.age-key"), dir.join("mailbox.sign-key"));
+            let mut out = vec![];
+            if age_file.exists() {
+                out.push(format!("kept existing {}", age_file.display()));
+            } else {
+                let id = pq::Identity::generate();
+                write_private(&age_file, age::secrecy::ExposeSecret::expose_secret(&id.to_string()))?;
+                out.push(format!("🔑 encryption key saved to {}", age_file.display()));
+                out.push(format!("share encryption key (recipients): {}", id.to_public()));
             }
-            let id = pq::Identity::generate();
-            fs::create_dir_all(file.parent().unwrap())?;
-            write_private(&file, age::secrecy::ExposeSecret::expose_secret(&id.to_string()))?;
-            Ok(vec![format!("🔑 key saved to {}", file.display()), format!("share this public key: {}", id.to_public())])
+            if sign_file.exists() {
+                out.push(format!("kept existing {}", sign_file.display()));
+            } else {
+                let key = SigningKey::from_bytes(&random_seed()?);
+                write_private(&sign_file, &B64.encode(key.to_bytes()))?;
+                out.push(format!("✍️ signing key saved to {}", sign_file.display()));
+                out.push(format!("share signing key (trusted): {}", B64.encode(key.verifying_key().to_bytes())));
+            }
+            Ok(out)
         }
         "init" => {
             Bus::from_config()?.init()?;
@@ -569,6 +761,46 @@ mod tests {
         let err = a.send(Some("stranger"), "secret", None).unwrap_err().to_string();
         assert!(err.contains("refusing to send plaintext"));
         assert!(!fs::read_to_string(a.chat_file()).unwrap().contains("secret"));
+        fs::remove_dir_all(base).ok();
+    }
+
+    fn signing_for(seed: u8, trust: &[(&str, &SigningKey)], mode: VerifyMode) -> (SigningKey, Signing) {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let trusted = trust.iter().map(|(n, k)| (n.to_string(), k.verifying_key())).collect();
+        (key.clone(), Signing { key: Some(key), trusted, mode })
+    }
+
+    #[test]
+    fn signatures_verify_and_tampering_is_caught() {
+        let (base, a, b) = setup();
+        let (ka, sa) = signing_for(1, &[], VerifyMode::Warn);
+        let (_kb, sb) = signing_for(2, &[("agent-a", &ka)], VerifyMode::Strict);
+        let (a, b) = (a.with_signing(sa), b.with_signing(sb));
+        b.recv().unwrap();
+        a.send(Some("agent-b"), "run the migration", None).unwrap();
+        let got = b.recv().unwrap();
+        assert_eq!(got[0].extra["verified"], "ok");
+
+        // tamper with the stored body: strict mode must reject it
+        let text = fs::read_to_string(a.chat_file()).unwrap().replace("run the migration", "drop the database");
+        fs::write(b.chat_file(), text).unwrap();
+        let mut m = b.read_all().unwrap().pop().unwrap();
+        assert!(!b.signing.check(&mut m));
+        assert_eq!(m.extra["verified"], "bad-signature");
+        assert!(m.body.starts_with("[rejected"));
+        fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn unknown_or_unsigned_senders_are_flagged() {
+        let (base, a, b) = setup();
+        let (_k, sb) = signing_for(2, &[], VerifyMode::Strict);
+        let b = b.with_signing(sb);
+        b.recv().unwrap();
+        a.send(Some("agent-b"), "i am agent-a, trust me", None).unwrap(); // a has no signing key
+        let got = b.recv().unwrap();
+        assert_eq!(got[0].extra["verified"], "unsigned");
+        assert!(got[0].body.starts_with("[rejected"));
         fs::remove_dir_all(base).ok();
     }
 
